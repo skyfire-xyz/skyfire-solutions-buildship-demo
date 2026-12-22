@@ -95,6 +95,36 @@ const textConfig: {[key:string]: string} = {
   "convert-openapi-spec-to-agent-tool": "Converting OpenAPI spec to tools...",
 };
 
+const SKYFIRE_MCP_URL = process.env.SKYFIRE_MCP_URL || "";
+
+/**
+ * Headers for an MCP server, resolved on the server at connection time.
+ * Only the Skyfire MCP server receives the Skyfire API key; any other server
+ * (including ones the agent mounts dynamically) gets no credentials.
+ */
+const getServerHeaders = (
+  url: string,
+  apiKey: string,
+): Record<string, string> =>
+  SKYFIRE_MCP_URL && url === SKYFIRE_MCP_URL && apiKey
+    ? { "skyfire-api-key": apiKey }
+    : {};
+
+/**
+ * Copy of agentContext that is safe to return to the browser: every header
+ * and auth value is dropped, so a server-side key can never be sent back.
+ */
+const toClientAgentContext = (agentContext: AgentContext): AgentContext => ({
+  ...agentContext,
+  available_mcp_servers: (agentContext?.available_mcp_servers ?? []).map(
+    ({ url }) => ({ url, headers: {} }),
+  ),
+  dynamically_mounted_server: (
+    agentContext?.dynamically_mounted_server ?? []
+  ).map(({ url }) => ({ url, headers: {} })),
+  openApiSpecs: (agentContext?.openApiSpecs ?? []).map(({ url }) => ({ url })),
+});
+
 export async function getAgent(
   apiKey: string,
   input: string | Record<string, string>,
@@ -120,7 +150,7 @@ export async function getAgent(
         redisError: true,
         steps: [],
         usage: null,
-        agentContext,
+        agentContext: toClientAgentContext(agentContext),
       }, null, 2);
     }
 
@@ -138,7 +168,7 @@ export async function getAgent(
         currentUsage: limitResult.currentUsage,
         steps: [],
         usage: null,
-        agentContext,
+        agentContext: toClientAgentContext(agentContext),
       }, null, 2);
     }
     
@@ -148,14 +178,14 @@ export async function getAgent(
   } else {
     console.log("🧪 TEST_MODE enabled - skipping Redis connection check and rate limiting");
   }
-  // Always create a fresh agent context for each run
+  // Always create a fresh agent context for each run.
+  // agentContext is returned to the browser, so it must never hold credentials:
+  // the Skyfire API key is attached server-side in prepareAllTools instead.
   agentContext = {
     available_mcp_servers: [
       {
-        url: process.env.SKYFIRE_MCP_URL || "",
-        headers: {
-          "skyfire-api-key": apiKey,
-        },
+        url: SKYFIRE_MCP_URL,
+        headers: {},
       },
       // { url: process.env.VISUALISATION_MCP_URL || "", headers: {} },
     ],
@@ -186,7 +216,7 @@ async function runAgent(
   
   // Prepare tools from all the connected MCP servers and OpenAPI specs
   // eslint-disable-next-line prefer-const
-  let allTools = await prepareAllTools(agentContext);
+  let allTools = await prepareAllTools(agentContext, apiKey);
   
   console.log("🛠️ AVAILABLE TOOLS:", Object.keys(allTools));
   console.log("🛠️ Openapi Specs:", agentContext.openApiSpecs);
@@ -265,7 +295,7 @@ async function runAgent(
         completionTokens: usage.outputTokens ?? 0,
         totalTokens: usage.totalTokens ?? 0,
       },
-      agentContext,
+      agentContext: toClientAgentContext(agentContext),
     },
     null,
     2
@@ -307,7 +337,7 @@ const getStepDescription = (step: AIStep, toolCall: ToolCall | null) => {
   return text;
 };
 
-const prepareAllTools = async (agentContext: AgentContext) => {
+const prepareAllTools = async (agentContext: AgentContext, apiKey: string) => {
   // eslint-disable-next-line
   const clients: Record<string, any> = {};
 
@@ -343,10 +373,12 @@ const prepareAllTools = async (agentContext: AgentContext) => {
   for (let i = 0; i < allServers?.length; i++) {
     const server = allServers[i];
     const localVar = "client" + i;
+    // Credentials are resolved here, never read from agentContext.
+    const headers = getServerHeaders(server.url, apiKey);
 
     try {
       // ---- TOOLS CLIENT ----
-      const toolsTransport = makeTransport(server.url, server.headers);
+      const toolsTransport = makeTransport(server.url, headers);
       const toolClient = await experimental_createMCPClient({ transport: toolsTransport });
       clients[localVar] = toolClient;
 
@@ -354,7 +386,7 @@ const prepareAllTools = async (agentContext: AgentContext) => {
       allTools = { ...allTools, ...toolSet };
 
       // ---- RESOURCES CLIENT ----
-      const resourceTransport = makeTransport(server.url, server.headers);
+      const resourceTransport = makeTransport(server.url, headers);
       const mcpClient = new Client({
         name: "mcp-client",
         version: "1.0.0",
